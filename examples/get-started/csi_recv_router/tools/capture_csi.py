@@ -10,8 +10,9 @@ from pathlib import Path
 
 try:
     import serial
+    from serial.tools import list_ports
 except ImportError:
-    sys.exit("pyserial is required: python3 -m pip install pyserial")
+    sys.exit("pyserial is required: python -m pip install pyserial")
 
 CSI_MAGIC = b"\xaa\x55"
 RESULT_MAGIC = b"\xaa\x56"
@@ -49,7 +50,11 @@ def main() -> None:
     parser = argparse.ArgumentParser(
         description="Capture one 10-second, 1000 Hz CSI measurement"
     )
-    parser.add_argument("port", help="e.g. /dev/cu.usbmodem5C371828181")
+    parser.add_argument(
+        "port",
+        nargs="?",
+        help="serial port, e.g. COM5 (Windows) or /dev/cu.usbmodem... (macOS)",
+    )
     parser.add_argument("-o", "--output", type=Path, default=Path("capture.csi"))
     parser.add_argument(
         "--raw-output",
@@ -67,9 +72,26 @@ def main() -> None:
         action="store_true",
         help="do not reset the ESP32-C5 after opening the serial port",
     )
+    parser.add_argument(
+        "--list-ports",
+        action="store_true",
+        help="list available serial ports and exit",
+    )
     args = parser.parse_args()
 
+    if args.list_ports:
+        ports = list(list_ports.comports())
+        if not ports:
+            print("No serial ports found.")
+        for item in ports:
+            print(f"{item.device}\t{item.description}\t{item.hwid}")
+        return
+    if not args.port:
+        parser.error("port is required unless --list-ports is used")
+
     args.output.parent.mkdir(parents=True, exist_ok=True)
+    if args.raw_output:
+        args.raw_output.parent.mkdir(parents=True, exist_ok=True)
     deadline = time.monotonic() + args.timeout
     buffer = bytearray()
     frame_count = 0
@@ -78,8 +100,16 @@ def main() -> None:
     sequence_gaps = 0
     previous_sequence = None
 
+    try:
+        serial_port = serial.Serial(args.port, 4_000_000, timeout=0.05)
+    except (serial.SerialException, OSError) as error:
+        sys.exit(
+            f"Could not open serial port {args.port}: {error}\n"
+            "Close ESP-IDF Monitor and other programs using the port, then retry."
+        )
+
     raw_output = args.raw_output.open("wb") if args.raw_output else None
-    with serial.Serial(args.port, 4_000_000, timeout=0.05) as port, args.output.open("wb") as output:
+    with serial_port as port, args.output.open("wb") as output:
         port.reset_input_buffer()
         if not args.no_reset:
             # RTS is connected to EN on Espressif development boards. Keep DTR
@@ -182,4 +212,7 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (serial.SerialException, OSError) as error:
+        sys.exit(f"CSI capture failed: {error}")

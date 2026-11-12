@@ -1,5 +1,7 @@
 # ESP32-C5 1000 Hz Ping / CSI collector
 
+Windows 10/11でのセットアップ、COMポート指定、書き込み、取得、解析は[WINDOWS_SETUP.md](WINDOWS_SETUP.md)を参照してください。
+
 ESP32-C5から接続中のWi-Fiルーター（DHCPで得たデフォルトゲートウェイ）へ、ICMP Echo Requestを **1 ms周期で10秒間、合計10,000回** 送ります。Echo Replyの受信とCSI処理は送信タスクから分離されているため、応答待ちによって次の送信が遅れません。
 
 CSIは64個の静的バッファプールを経由し、UART0から4 Mbpsのバイナリ形式でPCへ保存します。
