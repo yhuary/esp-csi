@@ -808,6 +808,9 @@ void app_main()
      */
     ESP_ERROR_CHECK(my_wifi_connect());
 
+    // Wi-Fiの省電力制御を無効化
+    ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
+
     /*
      * CSIデータを一時的に入れるQueueを作成
      */
