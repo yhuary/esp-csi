@@ -50,8 +50,23 @@
 #define CONFIG_FORCE_GAIN 0
 
 #if CONFIG_IDF_TARGET_ESP32S3 || CONFIG_IDF_TARGET_ESP32C3 || CONFIG_IDF_TARGET_ESP32C5 || CONFIG_IDF_TARGET_ESP32C6 || CONFIG_IDF_TARGET_ESP32C61
-#define CONFIG_GAIN_CONTROL 0
+#define CONFIG_GAIN_CONTROL 1 // AGC/FFTゲインを取得し，補正係数を計算する（CSI本体は生のまま送る）
 #endif
+
+/* UARTフレーム形式 v2（すべてリトルエンディアン）
+ *  0: 0xAA, 1: 0x55, 2: version(=2), 3: header_len(=26)
+ *  4-7 : seq (uint32)
+ *  8-11: timestamp [us] (uint32)
+ * 12-13: CSI長 len [byte] (uint16)
+ * 14: rssi (int8)        15: noise_floor (int8)
+ * 16: rx_format (uint8)  17: flags  bit0=first_word_invalid, bit1-2=stbc, bit3-4=gain_status
+ * 18: agc_gain (uint8)   19: fft_gain (int8)
+ * 20: agc_gain_baseline (uint8)  21: fft_gain_baseline (int8)
+ * 22-25: compensate_gain (float32)  ※ベースライン確定前は1.0
+ * 26-: CSI生データ（int8, 虚部→実部の順）
+ */
+#define CSI_FRAME_VERSION 2
+#define CSI_FRAME_HEADER_LEN 26
 
 #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 0, 0)
 #define ESP_IF_WIFI_STA ESP_MAC_WIFI_STA
@@ -74,6 +89,14 @@ typedef struct
     uint8_t secondary_channel; // セカンダリチャネルの位置（なし／上側／下側）
     uint8_t stbc;              // 空間時間ブロック符号の使用状況
     bool first_word_invalid;   // 最初の4バイトが無効かどうか
+
+    int8_t noise_floor;        // ノイズフロア
+    uint8_t agc_gain;          // このパケット受信時のAGCゲイン
+    int8_t fft_gain;           // このパケット受信時のFFTゲイン
+    uint8_t agc_gain_baseline; // ゲイン補正の基準（最初の100パケットの中央値）
+    int8_t fft_gain_baseline;
+    uint8_t gain_status;       // 0:基準を収集中 1:基準確定 2:ゲイン固定
+    float compensate_gain;     // 補正係数（生CSIに掛けると基準ゲイン相当になる）
 
     int8_t data[CSI_MAX_LEN];
 } csi_queue_item_t;
@@ -101,26 +124,42 @@ static uint32_t csi_dropped_count = 0;
 static void csi_process_task(void *arg)
 {
     csi_queue_item_t item;
-    uint8_t frame[8 + CSI_MAX_LEN];
+    uint8_t frame[CSI_FRAME_HEADER_LEN + CSI_MAX_LEN];
     frame[0] = 0xAA;
     frame[1] = 0x55;
+    frame[2] = CSI_FRAME_VERSION;
+    frame[3] = CSI_FRAME_HEADER_LEN;
 
     while (1)
     {
         if (xQueueReceive(csi_queue, &item, portMAX_DELAY) == pdTRUE)
         {
+            const uint32_t seq = (uint32_t)item.seq;
             const uint32_t ts = item.timestamp;
             const uint16_t len = (uint16_t)item.len;
             // Explicit little-endian encoding, matching Python int.from_bytes(..., "little")
-            frame[2] = (uint8_t)ts;
-            frame[3] = (uint8_t)(ts >> 8);
-            frame[4] = (uint8_t)(ts >> 16);
-            frame[5] = (uint8_t)(ts >> 24);
-            frame[6] = (uint8_t)len;
-            frame[7] = (uint8_t)(len >> 8);
-            memcpy(frame + 8, item.data, len);
-            const int written = uart_write_bytes(UART_NUM_0, frame, 8 + len);
-            if (written == (int)(8 + len))
+            for (int k = 0; k < 4; k++)
+            {
+                frame[4 + k] = (uint8_t)(seq >> (8 * k));
+                frame[8 + k] = (uint8_t)(ts >> (8 * k));
+            }
+            frame[12] = (uint8_t)len;
+            frame[13] = (uint8_t)(len >> 8);
+            frame[14] = (uint8_t)item.rssi;
+            frame[15] = (uint8_t)item.noise_floor;
+            frame[16] = item.rx_format;
+            frame[17] = (uint8_t)((item.first_word_invalid ? 0x01 : 0x00) |
+                                  ((item.stbc & 0x03) << 1) |
+                                  ((item.gain_status & 0x03) << 3));
+            frame[18] = item.agc_gain;
+            frame[19] = (uint8_t)item.fft_gain;
+            frame[20] = item.agc_gain_baseline;
+            frame[21] = (uint8_t)item.fft_gain_baseline;
+            memcpy(frame + 22, &item.compensate_gain, sizeof(float)); // ESP32-C5はリトルエンディアン
+            memcpy(frame + CSI_FRAME_HEADER_LEN, item.data, len);
+            const int frame_len = CSI_FRAME_HEADER_LEN + len;
+            const int written = uart_write_bytes(UART_NUM_0, frame, frame_len);
+            if (written == frame_len)
             {
                 csi_processed_count++; // accepted by UART driver, not proof of PC receipt
             }
@@ -188,9 +227,10 @@ static void wifi_csi_rx_cb(void *ctx, wifi_csi_info_t *info) // ctx
     float compensate_gain = 1.0f;
     static uint8_t agc_gain = 0;
     static int8_t fft_gain = 0;
-#if CONFIG_GAIN_CONTROL
     static uint8_t agc_gain_baseline = 0;
     static int8_t fft_gain_baseline = 0;
+    uint8_t gain_status = RX_GAIN_COLLECT;
+#if CONFIG_GAIN_CONTROL
     esp_csi_gain_ctrl_get_rx_gain(rx_ctrl, &agc_gain, &fft_gain);
     if (s_count < 100)
     {
@@ -204,7 +244,12 @@ static void wifi_csi_rx_cb(void *ctx, wifi_csi_info_t *info) // ctx
         ESP_LOGI(TAG, "fft_force %d, agc_force %d", fft_gain_baseline, agc_gain_baseline);
 #endif
     }
-    esp_csi_gain_ctrl_get_gain_compensation(&compensate_gain, agc_gain, fft_gain);
+    if (esp_csi_gain_ctrl_get_gain_compensation(&compensate_gain, agc_gain, fft_gain) != ESP_OK)
+    {
+        compensate_gain = 1.0f; // 基準確定前（最初の100パケット）は補正なし．PC側で捨てる
+    }
+    gain_status = (uint8_t)esp_csi_gain_ctrl_get_gain_status();
+    // 注意: ログ出力はUARTバイナリを壊すので，ESP_LOGDはデフォルトのログレベルでは出ない前提
     ESP_LOGD(TAG, "compensate_gain %f, agc_gain %d, fft_gain %d", compensate_gain, agc_gain, fft_gain);
 #endif
 
@@ -277,6 +322,14 @@ static void wifi_csi_rx_cb(void *ctx, wifi_csi_info_t *info) // ctx
 
     item.first_word_invalid = info->first_word_invalid;
 
+    item.noise_floor = rx_ctrl->noise_floor;
+    item.agc_gain = agc_gain;
+    item.fft_gain = fft_gain;
+    item.agc_gain_baseline = agc_gain_baseline;
+    item.fft_gain_baseline = fft_gain_baseline;
+    item.gain_status = gain_status;
+    item.compensate_gain = compensate_gain;
+
     /*
      * CSIデータが配列サイズを超えないようにする
      */
@@ -299,7 +352,8 @@ static void wifi_csi_rx_cb(void *ctx, wifi_csi_info_t *info) // ctx
 static void wifi_csi_init()
 {
     /**
-     * @brief In order to ensure the compatibility of routers, only LLTF sub-carriers are selected.
+     * @brief ESP32-C5ではacquire_csi_force_lltf=0のため，HT-LTFのみ取得する．
+     *        ルータがSTBCで送るとHT-LTF1/HT-LTF2（各57サブカリア，計228バイト）になる．
      */
 #if CONFIG_IDF_TARGET_ESP32C5 || CONFIG_IDF_TARGET_ESP32C61
     wifi_csi_config_t csi_config = {
@@ -350,7 +404,7 @@ static void wifi_csi_init()
 }
 
 // ICMP Echo Request (IPv4), wire format. Separate send/receive tasks.
-// The Python CSI binary framing remains unchanged.
+// CSIのUARTフレームはv2形式（ヘッダー26 byte，先頭のコメント参照）．
 #define ICMP_ECHO_REQUEST 8
 #define ICMP_ECHO_REPLY 0
 #define ICMP_IDENTIFIER 0xC512
@@ -841,6 +895,9 @@ void app_main()
         ESP_LOGE(TAG, "Failed to create CSI task");
         return;
     }
+
+    // ゲイン補正ライブラリは基準確定時にESP_LOGIを出し，UARTのバイナリを壊すので黙らせる
+    esp_log_level_set("wifi_rx_gain", ESP_LOG_NONE);
 
     // Do not start stats logger: its text would corrupt the binary UART stream.
     wifi_csi_init();
