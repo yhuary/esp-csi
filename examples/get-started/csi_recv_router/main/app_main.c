@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include <stdint.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/queue.h"
@@ -78,6 +79,17 @@ typedef struct
     int8_t data[CSI_MAX_LEN];
 } csi_queue_item_t;
 
+#define DIAG_MAGIC_0 0xAA
+#define DIAG_MAGIC_1 0x56
+
+// 診断フレームのイベント種類
+#define DIAG_SEND_OK 1
+#define DIAG_SEND_ERROR 2
+#define DIAG_ECHO_REPLY 3
+#define DIAG_TIMER_MISSED 4
+
+static SemaphoreHandle_t uart_mutex = NULL;
+
 #define WIFI_MAXIMUM_RETRY 3
 
 #define WIFI_CONNECTED_BIT BIT0
@@ -96,6 +108,10 @@ static uint32_t ping_timeout_count = 0;
 static uint32_t csi_received_count = 0;
 static uint32_t csi_processed_count = 0;
 static uint32_t csi_dropped_count = 0;
+
+// 診断フレームのUART出力状況
+static volatile uint32_t diag_written_count = 0;
+static volatile uint32_t diag_dropped_count = 0;
 
 /* QueueにCSIが来るまで待って、来たら item に取り出す*/
 static void csi_process_task(void *arg)
@@ -119,10 +135,22 @@ static void csi_process_task(void *arg)
             frame[6] = (uint8_t)len;
             frame[7] = (uint8_t)(len >> 8);
             memcpy(frame + 8, item.data, len);
-            const int written = uart_write_bytes(UART_NUM_0, frame, 8 + len);
+            int written = -1;
+
+            if (uart_mutex != NULL &&
+                xSemaphoreTake(uart_mutex, pdMS_TO_TICKS(20)) == pdTRUE)
+            {
+                written = uart_write_bytes(UART_NUM_0, frame, 8 + len);
+                xSemaphoreGive(uart_mutex);
+            }
+
             if (written == (int)(8 + len))
             {
-                csi_processed_count++; // accepted by UART driver, not proof of PC receipt
+                csi_processed_count++;
+            }
+            else
+            {
+                csi_dropped_count++;
             }
         }
     }
@@ -364,6 +392,58 @@ static volatile uint32_t icmp_send_ok_count = 0;
 static volatile uint32_t icmp_send_error_count = 0;
 static volatile uint32_t icmp_timer_missed_count = 0;
 
+static void write_diag_frame(
+    uint8_t event_type,
+    uint16_t sequence,
+    uint32_t timestamp_us,
+    uint16_t value)
+{
+    uint8_t frame[11];
+
+    frame[0] = DIAG_MAGIC_0;
+    frame[1] = DIAG_MAGIC_1;
+    frame[2] = event_type;
+
+    // ICMP sequence：リトルエンディアン
+    frame[3] = (uint8_t)sequence;
+    frame[4] = (uint8_t)(sequence >> 8);
+
+    // ESP32時刻：リトルエンディアン
+    frame[5] = (uint8_t)timestamp_us;
+    frame[6] = (uint8_t)(timestamp_us >> 8);
+    frame[7] = (uint8_t)(timestamp_us >> 16);
+    frame[8] = (uint8_t)(timestamp_us >> 24);
+
+    // 補助値：リトルエンディアン
+    frame[9] = (uint8_t)value;
+    frame[10] = (uint8_t)(value >> 8);
+
+    if (uart_mutex != NULL &&
+        xSemaphoreTake(uart_mutex, pdMS_TO_TICKS(10)) == pdTRUE)
+    {
+        int written = uart_write_bytes(
+            UART_NUM_0,
+            frame,
+            sizeof(frame));
+
+        xSemaphoreGive(uart_mutex);
+
+        if (written == (int)sizeof(frame))
+        {
+            diag_written_count++;
+        }
+        else
+        {
+            diag_dropped_count++;
+        }
+    }
+    else
+    {
+        // Mutexを取得できず、診断フレームを書き込めなかった
+        diag_dropped_count++;
+    }
+}
+
 static uint16_t icmp_checksum(const uint8_t *data, size_t len)
 {
     uint32_t sum = 0;
@@ -401,25 +481,65 @@ static void icmp_sender_task(void *arg)
 
     for (;;)
     {
-        // Discard backlog instead of generating an artificial burst after stalls.
         uint32_t ticks = ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
         if (ticks > 1)
-            icmp_timer_missed_count += ticks - 1;
-        packet[6] = (uint8_t)(sequence >> 8);
-        packet[7] = (uint8_t)sequence;
-        sequence++;
+        {
+            uint32_t missed = ticks - 1;
+            icmp_timer_missed_count += missed;
+
+            write_diag_frame(
+                DIAG_TIMER_MISSED,
+                sequence,
+                (uint32_t)esp_timer_get_time(),
+                missed > UINT16_MAX
+                    ? UINT16_MAX
+                    : (uint16_t)missed);
+        }
+
+        uint16_t current_sequence = sequence++;
+
+        packet[6] = (uint8_t)(current_sequence >> 8);
+        packet[7] = (uint8_t)current_sequence;
         packet[2] = 0;
         packet[3] = 0;
         uint16_t checksum = icmp_checksum(packet, sizeof(packet));
         packet[2] = (uint8_t)(checksum >> 8);
         packet[3] = (uint8_t)checksum;
+        uint32_t send_time_us = (uint32_t)esp_timer_get_time();
 
-        int n = sendto(icmp_sock, packet, sizeof(packet), 0,
-                       (struct sockaddr *)&icmp_target, sizeof(icmp_target));
+        int n = sendto(
+            icmp_sock,
+            packet,
+            sizeof(packet),
+            0,
+            (struct sockaddr *)&icmp_target,
+            sizeof(icmp_target));
+
         if (n == (int)sizeof(packet))
+        {
             icmp_send_ok_count++;
+
+            write_diag_frame(
+                DIAG_SEND_OK,
+                current_sequence,
+                send_time_us,
+                (uint16_t)n);
+        }
         else
+        {
             icmp_send_error_count++;
+
+            uint16_t error_value =
+                errno >= 0 && errno <= UINT16_MAX
+                    ? (uint16_t)errno
+                    : UINT16_MAX;
+
+            write_diag_frame(
+                DIAG_SEND_ERROR,
+                current_sequence,
+                send_time_us,
+                error_value);
+        }
     }
 }
 
@@ -451,9 +571,29 @@ static void icmp_receiver_task(void *arg)
         const uint8_t *icmp = packet + offset;
         if (icmp[0] != ICMP_ECHO_REPLY || icmp[1] != 0)
             continue;
-        uint16_t id = ((uint16_t)icmp[4] << 8) | icmp[5];
-        if (id == ICMP_IDENTIFIER)
-            ping_reply_count++;
+        uint16_t id =
+            ((uint16_t)icmp[4] << 8) |
+            icmp[5];
+
+        if (id != ICMP_IDENTIFIER)
+        {
+            continue;
+        }
+
+        uint16_t reply_sequence =
+            ((uint16_t)icmp[6] << 8) |
+            icmp[7];
+
+        uint32_t reply_time_us =
+            (uint32_t)esp_timer_get_time();
+
+        ping_reply_count++;
+
+        write_diag_frame(
+            DIAG_ECHO_REPLY,
+            reply_sequence,
+            reply_time_us,
+            (uint16_t)n);
     }
 }
 
@@ -492,7 +632,7 @@ static esp_err_t wifi_ping_router_start(void)
         .name = "icmp_tick",
     };
     ESP_ERROR_CHECK(esp_timer_create(&timer_args, &icmp_timer));
-    // 1000 Hz -> 1000 us; independent of Echo Reply arrival.
+    // 500 Hz -> 2000 us; independent of Echo Reply arrival.
     ESP_ERROR_CHECK(esp_timer_start_periodic(icmp_timer,
                                              1000000ULL / CONFIG_SEND_FREQUENCY));
     return ESP_OK;
@@ -800,6 +940,14 @@ void app_main()
     }
     // Apply baud rate even when UART0 was already installed by the console.
     ESP_ERROR_CHECK(uart_set_baudrate(UART_NUM_0, 2000000));
+
+    uart_mutex = xSemaphoreCreateMutex();
+
+    if (uart_mutex == NULL)
+    {
+        ESP_LOGE(TAG, "Failed to create UART mutex");
+        return;
+    }
 
     /**
      * @brief This helper function configures Wi-Fi, as selected in menuconfig.
