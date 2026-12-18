@@ -68,11 +68,11 @@ static uint8_t target_dmac[6];
 
 typedef struct
 {
-    int seq;                   // 受信機内部のCSI取得番号
+    int seq; // 受信機内部のCSI取得番号
 
-    uint16_t seq_ctrl;         // Wi-Fi Sequence Control
-    uint8_t retry;             // 再送フラグ
-    uint8_t qos_tid;           // QoS TID（非QoSは255）
+    uint16_t seq_ctrl; // Wi-Fi Sequence Control
+    uint8_t retry;     // 再送フラグ
+    uint8_t qos_tid;   // QoS TID（非QoSは255）
 
     int len;
     int8_t rssi;
@@ -154,8 +154,7 @@ static void csi_process_task(void *arg)
             const int written = uart_write_bytes(
                 UART_NUM_0,
                 frame,
-                12 + len
-            );
+                12 + len);
 
             if (written == (int)(12 + len))
             {
@@ -316,8 +315,7 @@ static void wifi_csi_init()
 {
     // Promiscuous Modeを有効化
     ESP_ERROR_CHECK(
-        esp_wifi_set_promiscuous(true)
-    );
+        esp_wifi_set_promiscuous(true));
 
     /**
      * @brief In order to ensure the compatibility of routers, only LLTF sub-carriers are selected.
@@ -363,32 +361,29 @@ static void wifi_csi_init()
         .shift = true,
     };
 #endif
-static wifi_ap_record_t s_ap_info = {0};
+    static wifi_ap_record_t s_ap_info = {0};
 
-ESP_ERROR_CHECK(
-    esp_wifi_sta_get_ap_info(&s_ap_info)
-);
+    ESP_ERROR_CHECK(
+        esp_wifi_sta_get_ap_info(&s_ap_info));
 
-// ========================================
-// ① CSI取得対象の宛先MACアドレスを設定
-// ========================================
+    // ========================================
+    // ① CSI取得対象の宛先MACアドレスを設定
+    // ========================================
 
 #if ENABLE_PING_SENDER
 
     // Ping送信機：自分自身のMACアドレス
     ESP_ERROR_CHECK(
-        esp_wifi_get_mac(WIFI_IF_STA, target_dmac)
-    );
+        esp_wifi_get_mac(WIFI_IF_STA, target_dmac));
     ESP_LOGI(
-    TAG,
-    "Target MAC: %02X:%02X:%02X:%02X:%02X:%02X",
-    target_dmac[0],
-    target_dmac[1],
-    target_dmac[2],
-    target_dmac[3],
-    target_dmac[4],
-    target_dmac[5]
-    );
+        TAG,
+        "Target MAC: %02X:%02X:%02X:%02X:%02X:%02X",
+        target_dmac[0],
+        target_dmac[1],
+        target_dmac[2],
+        target_dmac[3],
+        target_dmac[4],
+        target_dmac[5]);
 
 #else
 
@@ -396,39 +391,34 @@ ESP_ERROR_CHECK(
     // Ping送信機のMACアドレスを指定
     const uint8_t sender_mac[6] = {
         0xXX, 0xXX, 0xXX,
-        0xXX, 0xXX, 0xXX
-    };
+        0xXX, 0xXX, 0xXX};
 
     memcpy(target_dmac, sender_mac, 6);
 
 #endif
 
-// ========================================
-// ② CSIの取得設定
-// ========================================
+    // ========================================
+    // ② CSIの取得設定
+    // ========================================
 
-ESP_ERROR_CHECK(
-    esp_wifi_set_csi_config(&csi_config)
-);
+    ESP_ERROR_CHECK(
+        esp_wifi_set_csi_config(&csi_config));
 
-// ========================================
-// ③ CSIコールバックの登録
-// ========================================
+    // ========================================
+    // ③ CSIコールバックの登録
+    // ========================================
 
-ESP_ERROR_CHECK(
-    esp_wifi_set_csi_rx_cb(
-        wifi_csi_rx_cb,
-        s_ap_info.bssid
-    )
-);
+    ESP_ERROR_CHECK(
+        esp_wifi_set_csi_rx_cb(
+            wifi_csi_rx_cb,
+            s_ap_info.bssid));
 
-// ========================================
-// ④ CSI取得開始
-// ========================================
+    // ========================================
+    // ④ CSI取得開始
+    // ========================================
 
-ESP_ERROR_CHECK(
-    esp_wifi_set_csi(true)
-);
+    ESP_ERROR_CHECK(
+        esp_wifi_set_csi(true));
 }
 
 // ICMP Echo Request (IPv4), wire format. Separate send/receive tasks.
@@ -912,7 +902,7 @@ void app_main()
 
     // Do not start stats logger: its text would corrupt the binary UART stream.
     wifi_csi_init();
-    #if ENABLE_PING_SENDER
-        ESP_ERROR_CHECK(wifi_ping_router_start());
-    #endif
+#if ENABLE_PING_SENDER
+    ESP_ERROR_CHECK(wifi_ping_router_start());
+#endif
 }
