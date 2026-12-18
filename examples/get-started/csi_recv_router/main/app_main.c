@@ -18,7 +18,6 @@
 #include "freertos/task.h"
 #include "freertos/queue.h"
 #include "freertos/event_groups.h"
-#include "freertos/semphr.h"
 
 #include "driver/uart.h"
 
@@ -44,6 +43,7 @@
 #include "esp_csi_gain_ctrl.h"
 
 #define CONFIG_SEND_FREQUENCY 500 // target ICMP Echo Requests per second
+#define ENABLE_PING_SENDER 1
 #if CONFIG_IDF_TARGET_ESP32C5 || CONFIG_IDF_TARGET_ESP32C61
 #define CSI_FORCE_LLTF 0
 #endif
@@ -58,24 +58,34 @@
 #endif
 
 static const char *TAG = "csi_recv_router";
+
+// CSI取得対象の宛先MACアドレス
+static uint8_t target_dmac[6];
+
 /*キューに入れる箱の形*/
 #define CSI_MAX_LEN 512
 #define CSI_QUEUE_SIZE 64
 
 typedef struct
 {
-    int seq;            // CSIの通し番号(シーケンス番号)
-    int len;            // raw CSI配列の要素数
-    int8_t rssi;        // 受信状況確認(ほんとになる？)
-    uint32_t timestamp; // CSI受信時のタイムスタンプ(マイクロ秒)
+    int seq;                   // 受信機内部のCSI取得番号
 
-    uint8_t channel;           // CSIを受信したWi-Fiのプライマリチャネル番号
-    uint8_t rx_format;         // 受信したWi-FiフレームのPHY形式（例：HT、VHT、HEなど）
-    uint8_t secondary_channel; // セカンダリチャネルの位置（なし／上側／下側）
-    uint8_t stbc;              // 空間時間ブロック符号の使用状況
-    bool first_word_invalid;   // 最初の4バイトが無効かどうか
+    uint16_t seq_ctrl;         // Wi-Fi Sequence Control
+    uint8_t retry;             // 再送フラグ
+    uint8_t qos_tid;           // QoS TID（非QoSは255）
+
+    int len;
+    int8_t rssi;
+    uint32_t timestamp;
+
+    uint8_t channel;
+    uint8_t rx_format;
+    uint8_t secondary_channel;
+
+    bool first_word_invalid;
 
     int8_t data[CSI_MAX_LEN];
+
 } csi_queue_item_t;
 
 #define WIFI_MAXIMUM_RETRY 3
@@ -101,28 +111,55 @@ static uint32_t csi_dropped_count = 0;
 static void csi_process_task(void *arg)
 {
     csi_queue_item_t item;
-    uint8_t frame[8 + CSI_MAX_LEN];
+
+    uint8_t frame[12 + CSI_MAX_LEN];
+
     frame[0] = 0xAA;
-    frame[1] = 0x55;
+    frame[1] = 0x56;
 
     while (1)
     {
-        if (xQueueReceive(csi_queue, &item, portMAX_DELAY) == pdTRUE)
+        if (xQueueReceive(
+                csi_queue,
+                &item,
+                portMAX_DELAY) == pdTRUE)
         {
             const uint32_t ts = item.timestamp;
+            const uint16_t seq_ctrl = item.seq_ctrl;
             const uint16_t len = (uint16_t)item.len;
-            // Explicit little-endian encoding, matching Python int.from_bytes(..., "little")
+
+            // Timestamp
             frame[2] = (uint8_t)ts;
             frame[3] = (uint8_t)(ts >> 8);
             frame[4] = (uint8_t)(ts >> 16);
             frame[5] = (uint8_t)(ts >> 24);
-            frame[6] = (uint8_t)len;
-            frame[7] = (uint8_t)(len >> 8);
-            memcpy(frame + 8, item.data, len);
-            const int written = uart_write_bytes(UART_NUM_0, frame, 8 + len);
-            if (written == (int)(8 + len))
+
+            // Sequence Control
+            frame[6] = (uint8_t)seq_ctrl;
+            frame[7] = (uint8_t)(seq_ctrl >> 8);
+
+            // Retry Flag
+            frame[8] = item.retry;
+
+            // QoS TID
+            frame[9] = item.qos_tid;
+
+            // CSI Length
+            frame[10] = (uint8_t)len;
+            frame[11] = (uint8_t)(len >> 8);
+
+            // CSI Data
+            memcpy(frame + 12, item.data, len);
+
+            const int written = uart_write_bytes(
+                UART_NUM_0,
+                frame,
+                12 + len
+            );
+
+            if (written == (int)(12 + len))
             {
-                csi_processed_count++; // accepted by UART driver, not proof of PC receipt
+                csi_processed_count++;
             }
         }
     }
@@ -169,135 +206,119 @@ static void csi_stats_task(void *arg)
     vTaskDelete(NULL);
 }
 
-static void wifi_csi_rx_cb(void *ctx, wifi_csi_info_t *info) // ctx
+static void wifi_csi_rx_cb(void *ctx, wifi_csi_info_t *info)
 {
-
-    if (!info || !info->buf)
+    // ① CSIデータの有効性確認
+    if (!info || !info->buf || !ctx)
     {
-        ESP_LOGW(TAG, "<%s> wifi_csi_cb", esp_err_to_name(ESP_ERR_INVALID_ARG));
         return;
     }
 
-    if (memcmp(info->mac, ctx, 6))
+    // ② 送信元MACアドレスの確認
+    // APから送信されたフレームのみ取得
+    if (memcmp(info->mac, ctx, 6) != 0)
+    {
+        return;
+    }
+
+    // ③ 宛先MACアドレスの確認
+    // Ping送信機宛てのフレームのみ取得
+    if (memcmp(info->dmac, target_dmac, 6) != 0)
     {
         return;
     }
 
     const wifi_pkt_rx_ctrl_t *rx_ctrl = &info->rx_ctrl;
-    static int s_count = 0;
-    float compensate_gain = 1.0f;
-    static uint8_t agc_gain = 0;
-    static int8_t fft_gain = 0;
-#if CONFIG_GAIN_CONTROL
-    static uint8_t agc_gain_baseline = 0;
-    static int8_t fft_gain_baseline = 0;
-    esp_csi_gain_ctrl_get_rx_gain(rx_ctrl, &agc_gain, &fft_gain);
-    if (s_count < 100)
-    {
-        esp_csi_gain_ctrl_record_rx_gain(agc_gain, fft_gain);
-    }
-    else if (s_count == 100)
-    {
-        esp_csi_gain_ctrl_get_rx_gain_baseline(&agc_gain_baseline, &fft_gain_baseline);
-#if CONFIG_FORCE_GAIN
-        esp_csi_gain_ctrl_set_rx_force_gain(agc_gain_baseline, fft_gain_baseline);
-        ESP_LOGI(TAG, "fft_force %d, agc_force %d", fft_gain_baseline, agc_gain_baseline);
-#endif
-    }
-    esp_csi_gain_ctrl_get_gain_compensation(&compensate_gain, agc_gain, fft_gain);
-    ESP_LOGD(TAG, "compensate_gain %f, agc_gain %d, fft_gain %d", compensate_gain, agc_gain, fft_gain);
-#endif
 
-    /*#if CONFIG_IDF_TARGET_ESP32C5 || CONFIG_IDF_TARGET_ESP32C6 || CONFIG_IDF_TARGET_ESP32C61
-        if (!s_count) {
-            ESP_LOGI(TAG, "================ CSI RECV ================");
-            ets_printf("type,seq,mac,rssi,rate,noise_floor,fft_gain,agc_gain,channel,local_timestamp,sig_len,rx_format,len,first_word,data\n");
-        }
-        ets_printf("CSI_DATA,%d," MACSTR ",%d,%d,%d,%d,%d,%d,%d,%d,%d",
-                   s_count, MAC2STR(info->mac), rx_ctrl->rssi, rx_ctrl->rate,
-                   rx_ctrl->noise_floor, fft_gain, agc_gain, rx_ctrl->channel,
-                   rx_ctrl->timestamp, rx_ctrl->sig_len, rx_ctrl->cur_bb_format);
-    #else
-        if (!s_count) {
-            ESP_LOGI(TAG, "================ CSI RECV ================");
-            ets_printf("type,id,mac,rssi,rate,sig_mode,mcs,bandwidth,smoothing,not_sounding,aggregation,stbc,fec_coding,sgi,noise_floor,ampdu_cnt,channel,secondary_channel,local_timestamp,ant,sig_len,rx_format,len,first_word,data\n");
-        }
-        ets_printf("CSI_DATA,%d," MACSTR ",%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d",
-                   s_count, MAC2STR(info->mac), rx_ctrl->rssi, rx_ctrl->rate, rx_ctrl->sig_mode,
-                   rx_ctrl->mcs, rx_ctrl->cwb, rx_ctrl->smoothing, rx_ctrl->not_sounding,
-                   rx_ctrl->aggregation, rx_ctrl->stbc, rx_ctrl->fec_coding, rx_ctrl->sgi,
-                   rx_ctrl->noise_floor, rx_ctrl->ampdu_cnt, rx_ctrl->channel, rx_ctrl->secondary_channel,
-                   rx_ctrl->timestamp, rx_ctrl->ant, rx_ctrl->sig_len, rx_ctrl->sig_mode);
-    #endif
-
-#if (CONFIG_IDF_TARGET_ESP32C5 || CONFIG_IDF_TARGET_ESP32C61) && CSI_FORCE_LLTF
-
-        int16_t csi = ((int16_t)(((((uint16_t)info->buf[1]) << 8) | info->buf[0]) << 4) >> 4);
-        ets_printf(",%d,%d,\"[%d", (info->len - 2) / 2, info->first_word_invalid, (int16_t)(compensate_gain * csi));
-        for (int i = 2; i < (info->len - 2); i += 2) {
-            csi = ((int16_t)(((((uint16_t)info->buf[i + 1]) << 8) | info->buf[i]) << 4) >> 4);
-            ets_printf(",%d", (int16_t)(compensate_gain * csi));
-        }
-
-    #else
-        ets_printf(",%d,%d,\"[%d", info->len, info->first_word_invalid, (int16_t)(compensate_gain * info->buf[0]));
-        for (int i = 1; i < info->len; i++) {
-            ets_printf(",%d", (int16_t)(compensate_gain * info->buf[i]));
-        }
-    #endif
-        ets_printf("]\"\n");*/
-
-    csi_received_count++;
-
-    csi_queue_item_t item;
-
-    /*
-     * CSIの基本情報をQueue用の構造体にコピー
-     */
-
-    item.seq = s_count;
-    item.len = info->len;
-    item.rssi = rx_ctrl->rssi;
-    item.timestamp = rx_ctrl->timestamp;
-    item.channel = rx_ctrl->channel;
-    item.rx_format = rx_ctrl->cur_bb_format;
-
-    item.secondary_channel = rx_ctrl->second;
-
-    /*
-    ESP32-C5はstbcメンバが無いので，HTフレームの場合はHT-SIGからSTBC情報を取り出す
-    */
-    item.stbc = 0;
-
-    if (rx_ctrl->cur_bb_format == 2)
-    {
-
-        item.stbc = (rx_ctrl->he_siga1 >> 28) & 0x03;
-    }
-
-    item.first_word_invalid = info->first_word_invalid;
-
-    /*
-     * CSIデータが配列サイズを超えないようにする
-     */
-    if (item.len <= 0 || item.len > CSI_MAX_LEN)
+    // ④ CSIデータ長の確認
+    if (info->len == 0 || info->len > CSI_MAX_LEN)
     {
         csi_dropped_count++;
         return;
     }
 
+    // ⑤ Wi-Fiヘッダーの確認
+    if (!info->hdr || rx_ctrl->sig_len < 24)
+    {
+        return;
+    }
+
+    const uint8_t *hdr = info->hdr;
+
+    // Frame Controlの取得
+    uint16_t fc =
+        (uint16_t)hdr[0] |
+        ((uint16_t)hdr[1] << 8);
+
+    // データフレーム以外は除外
+    if ((fc & 0x000C) != 0x0008)
+    {
+        return;
+    }
+
+    // APからSTAへのフレームに限定
+    if ((fc & 0x0300) != 0x0200)
+    {
+        return;
+    }
+
+    // ⑥ Queueに格納する構造体の作成
+    static int s_count = 0;
+
+    csi_queue_item_t item = {0};
+
+    // ⑦ Wi-Fiフレーム識別情報の取得
+
+    // Sequence Control
+    item.seq_ctrl =
+        (uint16_t)hdr[22] |
+        ((uint16_t)hdr[23] << 8);
+
+    // Retry Flag
+    item.retry = (fc & 0x0800) ? 1 : 0;
+
+    // QoS TID
+    item.qos_tid = 255;
+
+    if (fc & 0x0080)
+    {
+        if (rx_ctrl->sig_len < 26)
+        {
+            return;
+        }
+
+        item.qos_tid = hdr[24] & 0x0F;
+    }
+
+    // ⑧ CSIの基本情報をコピー
+    item.seq = s_count++;
+    item.len = info->len;
+    item.rssi = rx_ctrl->rssi;
+    item.timestamp = rx_ctrl->timestamp;
+    item.channel = rx_ctrl->channel;
+    item.rx_format = rx_ctrl->cur_bb_format;
+    item.secondary_channel = rx_ctrl->second;
+    item.first_word_invalid = info->first_word_invalid;
+
+    // ⑨ CSIの生データをコピー
     memcpy(item.data, info->buf, item.len);
 
+    csi_received_count++;
+
+    // ⑩ Queueに格納
     if (xQueueSend(csi_queue, &item, 0) != pdTRUE)
     {
         csi_dropped_count++;
     }
-
-    s_count++;
 }
 
 static void wifi_csi_init()
 {
+    // Promiscuous Modeを有効化
+    ESP_ERROR_CHECK(
+        esp_wifi_set_promiscuous(true)
+    );
+
     /**
      * @brief In order to ensure the compatibility of routers, only LLTF sub-carriers are selected.
      */
@@ -342,15 +363,76 @@ static void wifi_csi_init()
         .shift = true,
     };
 #endif
-    static wifi_ap_record_t s_ap_info = {0};
-    ESP_ERROR_CHECK(esp_wifi_sta_get_ap_info(&s_ap_info));
-    ESP_ERROR_CHECK(esp_wifi_set_csi_config(&csi_config));
-    ESP_ERROR_CHECK(esp_wifi_set_csi_rx_cb(wifi_csi_rx_cb, s_ap_info.bssid));
-    ESP_ERROR_CHECK(esp_wifi_set_csi(true));
+static wifi_ap_record_t s_ap_info = {0};
+
+ESP_ERROR_CHECK(
+    esp_wifi_sta_get_ap_info(&s_ap_info)
+);
+
+// ========================================
+// ① CSI取得対象の宛先MACアドレスを設定
+// ========================================
+
+#if ENABLE_PING_SENDER
+
+    // Ping送信機：自分自身のMACアドレス
+    ESP_ERROR_CHECK(
+        esp_wifi_get_mac(WIFI_IF_STA, target_dmac)
+    );
+    ESP_LOGI(
+    TAG,
+    "Target MAC: %02X:%02X:%02X:%02X:%02X:%02X",
+    target_dmac[0],
+    target_dmac[1],
+    target_dmac[2],
+    target_dmac[3],
+    target_dmac[4],
+    target_dmac[5]
+    );
+
+#else
+
+    // Pingを送信しない受信機：
+    // Ping送信機のMACアドレスを指定
+    const uint8_t sender_mac[6] = {
+        0xXX, 0xXX, 0xXX,
+        0xXX, 0xXX, 0xXX
+    };
+
+    memcpy(target_dmac, sender_mac, 6);
+
+#endif
+
+// ========================================
+// ② CSIの取得設定
+// ========================================
+
+ESP_ERROR_CHECK(
+    esp_wifi_set_csi_config(&csi_config)
+);
+
+// ========================================
+// ③ CSIコールバックの登録
+// ========================================
+
+ESP_ERROR_CHECK(
+    esp_wifi_set_csi_rx_cb(
+        wifi_csi_rx_cb,
+        s_ap_info.bssid
+    )
+);
+
+// ========================================
+// ④ CSI取得開始
+// ========================================
+
+ESP_ERROR_CHECK(
+    esp_wifi_set_csi(true)
+);
 }
 
 // ICMP Echo Request (IPv4), wire format. Separate send/receive tasks.
-// The Python CSI binary framing remains unchanged.
+// CSI binary framing: AA56 + metadata + CSI
 #define ICMP_ECHO_REQUEST 8
 #define ICMP_ECHO_REPLY 0
 #define ICMP_IDENTIFIER 0xC512
@@ -496,20 +578,6 @@ static esp_err_t wifi_ping_router_start(void)
     ESP_ERROR_CHECK(esp_timer_start_periodic(icmp_timer,
                                              1000000ULL / CONFIG_SEND_FREQUENCY));
     return ESP_OK;
-}
-
-static void wifi_set_ht_protocols(void)
-{
-    wifi_protocols_t protocols = {
-        .ghz_2g = WIFI_PROTOCOL_11B |
-                  WIFI_PROTOCOL_11G |
-                  WIFI_PROTOCOL_11N,
-
-        .ghz_5g = WIFI_PROTOCOL_11A |
-                  WIFI_PROTOCOL_11N};
-
-    ESP_ERROR_CHECK(
-        esp_wifi_set_protocols(WIFI_IF_STA, &protocols));
 }
 
 static void my_wifi_got_ip_handler(
@@ -844,5 +912,7 @@ void app_main()
 
     // Do not start stats logger: its text would corrupt the binary UART stream.
     wifi_csi_init();
-    ESP_ERROR_CHECK(wifi_ping_router_start());
+    #if ENABLE_PING_SENDER
+        ESP_ERROR_CHECK(wifi_ping_router_start());
+    #endif
 }
