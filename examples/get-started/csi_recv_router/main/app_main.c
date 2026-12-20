@@ -43,7 +43,21 @@
 #include "esp_csi_gain_ctrl.h"
 
 #define CONFIG_SEND_FREQUENCY 500 // target ICMP Echo Requests per second
-#define ENABLE_PING_SENDER 0
+
+// ========================================
+// Device configuration
+// ========================================
+
+#define DEVICE_NAME "A"
+
+// 1 = 5 GHz
+// 0 = 2.4 GHz
+#define DEVICE_BAND_5G 1
+
+// 1 = Ping sender
+// 0 = Passive receiver
+#define ENABLE_PING_SENDER 1
+
 #if CONFIG_IDF_TARGET_ESP32C5 || CONFIG_IDF_TARGET_ESP32C61
 #define CSI_FORCE_LLTF 0
 #endif
@@ -366,6 +380,18 @@ static void wifi_csi_init()
     ESP_ERROR_CHECK(
         esp_wifi_sta_get_ap_info(&s_ap_info));
 
+        ESP_LOGI(
+            TAG,
+            "AP BSSID: " MACSTR,
+            MAC2STR(s_ap_info.bssid)
+        );
+
+        ESP_LOGI(
+            TAG,
+            "CHANNEL : %u",
+            (unsigned int)s_ap_info.primary
+        );
+
     // ========================================
     // ① CSI取得対象の宛先MACアドレスを設定
     // ========================================
@@ -385,7 +411,7 @@ static void wifi_csi_init()
         target_dmac[4],
         target_dmac[5]);
 
-    vTaskDelay(pdMS_TO_TICKS(5000));
+
 #else
 
     // Pingを送信しない受信機：
@@ -716,6 +742,35 @@ static esp_err_t my_wifi_connect(void)
     }
     wifi_started = true;
 
+    // ========================================
+    // 使用する周波数帯を固定
+    // ========================================
+
+    #if DEVICE_BAND_5G
+
+        err = esp_wifi_set_band_mode(
+            WIFI_BAND_MODE_5G_ONLY
+        );
+
+    #else
+
+        err = esp_wifi_set_band_mode(
+            WIFI_BAND_MODE_2G_ONLY
+        );
+
+    #endif
+
+    if (err != ESP_OK)
+    {
+        ESP_LOGE(
+            TAG,
+            "Failed to set Wi-Fi band: %s",
+            esp_err_to_name(err)
+        );
+
+        goto cleanup;
+    }
+
     // ⑦ 使用するWi-Fi規格を設定
     wifi_protocols_t protocols = {
         .ghz_2g = WIFI_PROTOCOL_11B |
@@ -870,7 +925,61 @@ void app_main()
     uint8_t sta_mac[6];
 
     ESP_ERROR_CHECK(
-        esp_wifi_get_mac(WIFI_IF_STA, sta_mac));
+        esp_wifi_get_mac(
+            WIFI_IF_STA,
+            sta_mac
+        )
+    );
+
+
+    // ========================================
+    // Device information
+    // ========================================
+
+    ESP_LOGI(
+        TAG,
+        "===== DEVICE CONFIG ====="
+    );
+
+    ESP_LOGI(
+        TAG,
+        "DEVICE : %s",
+        DEVICE_NAME
+    );
+
+    #if DEVICE_BAND_5G
+
+    ESP_LOGI(
+        TAG,
+        "BAND   : 5 GHz"
+    );
+
+    #else
+
+    ESP_LOGI(
+        TAG,
+        "BAND   : 2.4 GHz"
+    );
+
+    #endif
+
+
+    #if ENABLE_PING_SENDER
+
+    ESP_LOGI(
+        TAG,
+        "ROLE   : PING_SENDER"
+    );
+
+    #else
+
+    ESP_LOGI(
+        TAG,
+        "ROLE   : PASSIVE_RECEIVER"
+    );
+
+    #endif
+
 
     ESP_LOGI(
         TAG,
@@ -880,7 +989,13 @@ void app_main()
         sta_mac[2],
         sta_mac[3],
         sta_mac[4],
-        sta_mac[5]);
+        sta_mac[5]
+    );
+
+    ESP_LOGI(
+        TAG,
+        "========================="
+    );
     // Wi-Fiの省電力制御を無効化
     ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
 
