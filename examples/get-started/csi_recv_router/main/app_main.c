@@ -43,7 +43,7 @@
 #include "esp_csi_gain_ctrl.h"
 
 #define CONFIG_SEND_FREQUENCY 500 // target ICMP Echo Requests per second
-#define ENABLE_PING_SENDER 1
+#define ENABLE_PING_SENDER 0
 #if CONFIG_IDF_TARGET_ESP32C5 || CONFIG_IDF_TARGET_ESP32C61
 #define CSI_FORCE_LLTF 0
 #endif
@@ -385,6 +385,7 @@ static void wifi_csi_init()
         target_dmac[4],
         target_dmac[5]);
 
+    vTaskDelay(pdMS_TO_TICKS(5000));
 #else
 
     // Pingを送信しない受信機：
@@ -857,7 +858,7 @@ void app_main()
             0));
     }
     // Apply baud rate even when UART0 was already installed by the console.
-    ESP_ERROR_CHECK(uart_set_baudrate(UART_NUM_0, 2000000));
+    // ESP_ERROR_CHECK(uart_set_baudrate(UART_NUM_0, 2000000));
 
     /**
      * @brief This helper function configures Wi-Fi, as selected in menuconfig.
@@ -866,6 +867,20 @@ void app_main()
      */
     ESP_ERROR_CHECK(my_wifi_connect());
 
+    uint8_t sta_mac[6];
+
+    ESP_ERROR_CHECK(
+        esp_wifi_get_mac(WIFI_IF_STA, sta_mac));
+
+    ESP_LOGI(
+        TAG,
+        "STA MAC: %02X:%02X:%02X:%02X:%02X:%02X",
+        sta_mac[0],
+        sta_mac[1],
+        sta_mac[2],
+        sta_mac[3],
+        sta_mac[4],
+        sta_mac[5]);
     // Wi-Fiの省電力制御を無効化
     ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
 
