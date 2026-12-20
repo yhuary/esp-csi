@@ -417,8 +417,8 @@ static void wifi_csi_init()
     // Pingを送信しない受信機：
     // Ping送信機のMACアドレスを指定
     const uint8_t sender_mac[6] = {
-        0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00};
+        0x38, 0x44, 0xBE,
+        0xAA, 0x0A, 0x68};
 
     memcpy(target_dmac, sender_mac, 6);
     ESP_LOGI(
@@ -1006,6 +1006,7 @@ void app_main()
         TAG,
         "========================="
     );
+
     // Wi-Fiの省電力制御を無効化
     ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
 
