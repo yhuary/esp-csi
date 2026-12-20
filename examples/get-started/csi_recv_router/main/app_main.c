@@ -48,7 +48,7 @@
 // Device configuration
 // ========================================
 
-#define DEVICE_NAME "C"
+#define DEVICE_NAME "D"
 
 // 1 = 5 GHz
 // 0 = 2.4 GHz
@@ -56,7 +56,7 @@
 
 // 1 = Ping sender
 // 0 = Passive receiver
-#define ENABLE_PING_SENDER 1
+#define ENABLE_PING_SENDER 0
 
 #if CONFIG_IDF_TARGET_ESP32C5 || CONFIG_IDF_TARGET_ESP32C61
 #define CSI_FORCE_LLTF 0
