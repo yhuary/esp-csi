@@ -48,15 +48,15 @@
 // Device configuration
 // ========================================
 
-#define DEVICE_NAME "D"
+#define DEVICE_NAME "A"
 
 // 1 = 5 GHz
 // 0 = 2.4 GHz
-#define DEVICE_BAND_5G 0
+#define DEVICE_BAND_5G 1
 
 // 1 = Ping sender
 // 0 = Passive receiver
-#define ENABLE_PING_SENDER 0
+#define ENABLE_PING_SENDER 1
 
 #if CONFIG_IDF_TARGET_ESP32C5 || CONFIG_IDF_TARGET_ESP32C61
 #define CSI_FORCE_LLTF 0
@@ -418,7 +418,7 @@ static void wifi_csi_init()
     // Ping送信機のMACアドレスを指定
     const uint8_t sender_mac[6] = {
         0x38, 0x44, 0xBE,
-        0xAA, 0x0A, 0x68};
+        0xA7, 0xB5, 0xE0};
 
     memcpy(target_dmac, sender_mac, 6);
     ESP_LOGI(
