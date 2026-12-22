@@ -48,15 +48,23 @@
 // Device configuration
 // ========================================
 
-#define DEVICE_NAME "B"
+#define DEVICE_NAME "D"
 
 // 1 = 5 GHz
 // 0 = 2.4 GHz
-#define DEVICE_BAND_5G 1
+#define DEVICE_BAND_5G 0
 
 // 1 = Ping sender
 // 0 = Passive receiver
 #define ENABLE_PING_SENDER 0
+
+// Not used for filtering in this broadcast test (boot log only).
+#define CAPTURE_OWN_MAC 0
+
+// This is a temporary TEXT-ONLY diagnostic build for physical A.
+// Do not use Python CSI recorder while this is enabled.
+#define CSI_DIAG_MODE 0
+// 2 = RAW/Queue/TX checks WITH normal AA56 UART streaming, one report after 20 seconds
 
 #if CONFIG_IDF_TARGET_ESP32C5 || CONFIG_IDF_TARGET_ESP32C61
 #define CSI_FORCE_LLTF 0
@@ -79,6 +87,7 @@ static uint8_t target_dmac[6];
 /*キューに入れる箱の形*/
 #define CSI_MAX_LEN 512
 #define CSI_QUEUE_SIZE 64
+#define CSI_PHY_HEADER_SIZE 49  // AA58: AA57 header + dmac[6] + addr1[6]
 
 typedef struct
 {
@@ -97,6 +106,17 @@ typedef struct
     uint8_t secondary_channel;
 
     bool first_word_invalid;
+    uint8_t estimate_valid;
+    uint8_t rx_state;
+    uint8_t rxend_state;
+    uint8_t rate;
+    uint16_t sig_len;
+    uint32_t he_siga1;
+    uint16_t he_siga2;
+    uint16_t estimate_len;
+    uint16_t frame_control;
+    uint8_t dmac[6];       // CSI callback destination
+    uint8_t addr1[6];      // 802.11 header Address 1 (RA/DA for FromDS)
 
     int8_t data[CSI_MAX_LEN];
 
@@ -121,15 +141,35 @@ static uint32_t csi_received_count = 0;
 static uint32_t csi_processed_count = 0;
 static uint32_t csi_dropped_count = 0;
 
+// Diagnostic counters (updated only in CSI callback / queue consumer).
+static volatile uint32_t diag_cb_frames = 0;
+static volatile uint32_t diag_raw_changed = 0;
+// CSI validity counters: official ESP32-C5 rx_ctrl fields.
+static volatile uint32_t diag_estimate_valid = 0;
+static volatile uint32_t diag_estimate_invalid = 0;
+static volatile uint32_t diag_valid_changed = 0;
+static volatile uint32_t diag_invalid_changed = 0;
+static volatile uint32_t diag_rx_state_error = 0;
+static volatile uint32_t diag_rxend_state_error = 0;
+static volatile uint32_t diag_first_word_invalid = 0;
+static volatile uint32_t diag_queue_frames = 0;
+static volatile uint32_t diag_queue_changed = 0;
+static volatile uint32_t diag_tx_changed = 0;
+static volatile uint32_t diag_tx_copy_mismatch = 0;
+static volatile uint32_t diag_copy_mismatch = 0;
+static volatile uint32_t diag_timestamp_changed = 0;
+static volatile int diag_rssi_min = 127;
+static volatile int diag_rssi_max = -128;
+
 /* QueueにCSIが来るまで待って、来たら item に取り出す*/
 static void csi_process_task(void *arg)
 {
     csi_queue_item_t item;
 
-    uint8_t frame[12 + CSI_MAX_LEN];
+    uint8_t frame[CSI_PHY_HEADER_SIZE + CSI_MAX_LEN];
 
     frame[0] = 0xAA;
-    frame[1] = 0x56;
+    frame[1] = 0x58; // Address metadata; use AA58 reader only.
 
     while (1)
     {
@@ -138,6 +178,32 @@ static void csi_process_task(void *arg)
                 &item,
                 portMAX_DELAY) == pdTRUE)
         {
+#if CSI_DIAG_MODE == 1
+            // This path does not write any CSI binary to UART.
+            static int8_t prev_queue[CSI_MAX_LEN];
+            static int prev_queue_len = -1;
+            if (prev_queue_len >= 0 &&
+                (prev_queue_len != item.len ||
+                 memcmp(prev_queue, item.data, item.len) != 0)) {
+                diag_queue_changed++;
+            }
+            memcpy(prev_queue, item.data, item.len);
+            prev_queue_len = item.len;
+            diag_queue_frames++;
+#else
+#if CSI_DIAG_MODE == 2
+            // Capture the Queue contents in the NORMAL UART streaming path.
+            static int8_t prev_queue[CSI_MAX_LEN];
+            static int prev_queue_len = -1;
+            if (prev_queue_len >= 0 &&
+                (prev_queue_len != item.len ||
+                 memcmp(prev_queue, item.data, item.len) != 0)) {
+                diag_queue_changed++;
+            }
+            memcpy(prev_queue, item.data, item.len);
+            prev_queue_len = item.len;
+            diag_queue_frames++;
+#endif
             const uint32_t ts = item.timestamp;
             const uint16_t seq_ctrl = item.seq_ctrl;
             const uint16_t len = (uint16_t)item.len;
@@ -162,18 +228,65 @@ static void csi_process_task(void *arg)
             frame[10] = (uint8_t)len;
             frame[11] = (uint8_t)(len >> 8);
 
-            // CSI Data
-            memcpy(frame + 12, item.data, len);
+            // Extended per-frame metadata, explicitly little-endian.
+            const uint32_t local_seq = (uint32_t)item.seq;
+            frame[12] = (uint8_t)local_seq;
+            frame[13] = (uint8_t)(local_seq >> 8);
+            frame[14] = (uint8_t)(local_seq >> 16);
+            frame[15] = (uint8_t)(local_seq >> 24);
+            frame[16] = (uint8_t)item.rssi;
+            frame[17] = item.rx_format;
+            frame[18] = item.channel;
+            frame[19] = item.secondary_channel;
+            frame[20] = item.estimate_valid;
+            frame[21] = item.first_word_invalid ? 1 : 0;
+            frame[22] = item.rx_state;
+            frame[23] = item.rxend_state;
+            frame[24] = item.rate;
+            frame[25] = (uint8_t)item.sig_len;
+            frame[26] = (uint8_t)(item.sig_len >> 8);
+            frame[27] = (uint8_t)item.he_siga1;
+            frame[28] = (uint8_t)(item.he_siga1 >> 8);
+            frame[29] = (uint8_t)(item.he_siga1 >> 16);
+            frame[30] = (uint8_t)(item.he_siga1 >> 24);
+            frame[31] = (uint8_t)item.he_siga2;
+            frame[32] = (uint8_t)(item.he_siga2 >> 8);
+            frame[33] = (uint8_t)item.estimate_len;
+            frame[34] = (uint8_t)(item.estimate_len >> 8);
+            frame[35] = (uint8_t)item.frame_control;
+            frame[36] = (uint8_t)(item.frame_control >> 8);
 
+            memcpy(frame + 37, item.dmac, 6);
+            memcpy(frame + 43, item.addr1, 6);
+
+            // CSI data follows extended header.
+            memcpy(frame + CSI_PHY_HEADER_SIZE, item.data, len);
+
+#if CSI_DIAG_MODE == 2
+            // Check bytes immediately BEFORE uart_write_bytes().
+            static uint8_t prev_tx[CSI_MAX_LEN];
+            static int prev_tx_len = -1;
+            if (prev_tx_len >= 0 &&
+                (prev_tx_len != len ||
+                 memcmp(prev_tx, frame + CSI_PHY_HEADER_SIZE, len) != 0)) {
+                diag_tx_changed++;
+            }
+            if (memcmp(frame + CSI_PHY_HEADER_SIZE, item.data, len) != 0) {
+                diag_tx_copy_mismatch++;
+            }
+            memcpy(prev_tx, frame + CSI_PHY_HEADER_SIZE, len);
+            prev_tx_len = len;
+#endif
             const int written = uart_write_bytes(
                 UART_NUM_0,
                 frame,
-                12 + len);
+                CSI_PHY_HEADER_SIZE + len);
 
-            if (written == (int)(12 + len))
+            if (written == (int)(CSI_PHY_HEADER_SIZE + len))
             {
                 csi_processed_count++;
             }
+#endif  // CSI_DIAG_MODE
         }
     }
 }
@@ -183,39 +296,34 @@ static void csi_process_task(void *arg)
  */
 static void csi_stats_task(void *arg)
 {
-    /*
-     * 60秒待つ
-     */
+    // One report, after 20 seconds, then stop this reporting task.
     vTaskDelay(pdMS_TO_TICKS(20000));
-
-    /*
-     * 60秒間の結果を1回だけ表示
-     */
-    ESP_LOGI(TAG, "===== 20 SEC RESULT =====");
-
-    ESP_LOGI(TAG, "CSI received  : %lu",
-             (unsigned long)csi_received_count);
-
-    ESP_LOGI(TAG, "CSI processed : %lu",
-             (unsigned long)csi_processed_count);
-
-    ESP_LOGI(TAG, "CSI dropped   : %lu",
-             (unsigned long)csi_dropped_count);
-
-    ESP_LOGI(TAG, "Ping reply     : %lu",
-             (unsigned long)ping_reply_count);
-
-    ESP_LOGI(TAG, "Ping timeout   : %lu",
-             (unsigned long)ping_timeout_count);
-
-    ESP_LOGI(TAG, "Ping total     : %lu",
-             (unsigned long)(ping_reply_count + ping_timeout_count));
-
-    ESP_LOGI(TAG, "=========================");
-
-    /*
-     * このTask自身を終了
-     */
+#if CSI_DIAG_MODE == 2
+    // No further CSI bytes after this point; let queued UART data drain.
+    ESP_ERROR_CHECK(esp_wifi_set_csi(false));
+    vTaskDelay(pdMS_TO_TICKS(1000));
+    ESP_ERROR_CHECK(uart_wait_tx_done(UART_NUM_0, pdMS_TO_TICKS(2000)));
+#endif
+    ESP_LOGI(TAG, "========== CSI DEBUG 20 SEC ==========");
+    ESP_LOGI(TAG, "Callback CSI frames : %lu", (unsigned long)diag_cb_frames);
+    ESP_LOGI(TAG, "RAW changed vs prev : %lu", (unsigned long)diag_raw_changed);
+    ESP_LOGI(TAG, "CSI estimate valid    : %lu", (unsigned long)diag_estimate_valid);
+    ESP_LOGI(TAG, "CSI estimate invalid  : %lu", (unsigned long)diag_estimate_invalid);
+    ESP_LOGI(TAG, "RAW changes (valid)   : %lu", (unsigned long)diag_valid_changed);
+    ESP_LOGI(TAG, "RAW changes (invalid) : %lu", (unsigned long)diag_invalid_changed);
+    ESP_LOGI(TAG, "RX state != 0         : %lu", (unsigned long)diag_rx_state_error);
+    ESP_LOGI(TAG, "RX end state != 0     : %lu", (unsigned long)diag_rxend_state_error);
+    ESP_LOGI(TAG, "First word invalid    : %lu", (unsigned long)diag_first_word_invalid);
+    ESP_LOGI(TAG, "Queue CSI frames    : %lu", (unsigned long)diag_queue_frames);
+    ESP_LOGI(TAG, "Queue changed       : %lu", (unsigned long)diag_queue_changed);
+    ESP_LOGI(TAG, "TX changed          : %lu", (unsigned long)diag_tx_changed);
+    ESP_LOGI(TAG, "TX/COPY mismatches  : %lu", (unsigned long)diag_tx_copy_mismatch);
+    ESP_LOGI(TAG, "UART frames written : %lu", (unsigned long)csi_processed_count);
+    ESP_LOGI(TAG, "RAW/COPY mismatches : %lu", (unsigned long)diag_copy_mismatch);
+    ESP_LOGI(TAG, "Timestamp changed   : %lu", (unsigned long)diag_timestamp_changed);
+    ESP_LOGI(TAG, "RSSI min..max       : %d .. %d", (int)diag_rssi_min, (int)diag_rssi_max);
+    ESP_LOGI(TAG, "Queue dropped       : %lu", (unsigned long)csi_dropped_count);
+    ESP_LOGI(TAG, "======================================");
     vTaskDelete(NULL);
 }
 
@@ -234,12 +342,8 @@ static void wifi_csi_rx_cb(void *ctx, wifi_csi_info_t *info)
         return;
     }
 
-    // ③ 宛先MACアドレスの確認
-    // Ping送信機宛てのフレームのみ取得
-    if (memcmp(info->dmac, target_dmac, 6) != 0)
-    {
-        return;
-    }
+    // Only group broadcast frames; inspect the actual 802.11 Address 1 below.
+    // Do not filter on target_dmac.
 
     const wifi_pkt_rx_ctrl_t *rx_ctrl = &info->rx_ctrl;
 
@@ -271,6 +375,14 @@ static void wifi_csi_rx_cb(void *ctx, wifi_csi_info_t *info)
 
     // APからSTAへのフレームに限定
     if ((fc & 0x0300) != 0x0200)
+    {
+        return;
+    }
+
+    // FromDS frames: Address 1 is the receiver/destination.
+    // Require a physical broadcast frame, not an AP-converted unicast.
+    static const uint8_t broadcast_mac[6] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
+    if (memcmp(hdr + 4, broadcast_mac, 6) != 0)
     {
         return;
     }
@@ -312,9 +424,54 @@ static void wifi_csi_rx_cb(void *ctx, wifi_csi_info_t *info)
     item.rx_format = rx_ctrl->cur_bb_format;
     item.secondary_channel = rx_ctrl->second;
     item.first_word_invalid = info->first_word_invalid;
+    item.estimate_valid = rx_ctrl->rx_channel_estimate_info_vld != 0;
+    item.rx_state = rx_ctrl->rx_state;
+    item.rxend_state = rx_ctrl->rxend_state;
+    item.rate = rx_ctrl->rate;
+    item.sig_len = rx_ctrl->sig_len;
+    item.he_siga1 = rx_ctrl->he_siga1;
+    item.he_siga2 = rx_ctrl->he_siga2;
+    item.estimate_len = rx_ctrl->rx_channel_estimate_len;
+    item.frame_control = fc;
+    memcpy(item.dmac, info->dmac, 6);
+    memcpy(item.addr1, hdr + 4, 6);
 
     // ⑨ CSIの生データをコピー
     memcpy(item.data, info->buf, item.len);
+
+#if CSI_DIAG_MODE
+    // Count HW validity *after the existing MAC / 802.11 filters*.
+    const bool estimate_valid = (rx_ctrl->rx_channel_estimate_info_vld != 0);
+    if (estimate_valid) diag_estimate_valid++;
+    else diag_estimate_invalid++;
+    if (rx_ctrl->rx_state != 0) diag_rx_state_error++;
+    if (rx_ctrl->rxend_state != 0) diag_rxend_state_error++;
+    if (info->first_word_invalid) diag_first_word_invalid++;
+
+    // Compare fresh info->buf BEFORE the callback returns.
+    static int8_t prev_raw[CSI_MAX_LEN];
+    static int prev_raw_len = -1;
+    static uint32_t prev_timestamp = 0;
+    if (prev_raw_len >= 0 &&
+        (prev_raw_len != item.len ||
+         memcmp(prev_raw, info->buf, item.len) != 0)) {
+        diag_raw_changed++;
+        if (estimate_valid) diag_valid_changed++;
+        else diag_invalid_changed++;
+    }
+    if (prev_raw_len >= 0 && prev_timestamp != item.timestamp) {
+        diag_timestamp_changed++;
+    }
+    if (memcmp(item.data, info->buf, item.len) != 0) {
+        diag_copy_mismatch++;
+    }
+    memcpy(prev_raw, info->buf, item.len);
+    prev_raw_len = item.len;
+    prev_timestamp = item.timestamp;
+    if ((int)item.rssi < diag_rssi_min) diag_rssi_min = (int)item.rssi;
+    if ((int)item.rssi > diag_rssi_max) diag_rssi_max = (int)item.rssi;
+    diag_cb_frames++;
+#endif
 
     csi_received_count++;
 
@@ -327,9 +484,9 @@ static void wifi_csi_rx_cb(void *ctx, wifi_csi_info_t *info)
 
 static void wifi_csi_init()
 {
-    // Promiscuous Modeを有効化
+    // Normal STA reception, no promiscuous capture.
     ESP_ERROR_CHECK(
-        esp_wifi_set_promiscuous(true));
+        esp_wifi_set_promiscuous(false));
 
     /**
      * @brief In order to ensure the compatibility of routers, only LLTF sub-carriers are selected.
@@ -337,7 +494,7 @@ static void wifi_csi_init()
 #if CONFIG_IDF_TARGET_ESP32C5 || CONFIG_IDF_TARGET_ESP32C61
     wifi_csi_config_t csi_config = {
         .enable = true,
-        .acquire_csi_legacy = false,
+        .acquire_csi_legacy = true,
         .acquire_csi_force_lltf = CSI_FORCE_LLTF,
         .acquire_csi_ht20 = true,
         .acquire_csi_ht40 = false,
@@ -349,6 +506,7 @@ static void wifi_csi_init()
         .acquire_csi_he_stbc_mode = 2,
         .val_scale_cfg = 0,
         .dump_ack_en = false,
+        .lltf_bit_mode = 1,
         .reserved = false};
 #elif CONFIG_IDF_TARGET_ESP32C6
     wifi_csi_config_t csi_config = {
@@ -396,7 +554,7 @@ static void wifi_csi_init()
     // ① CSI取得対象の宛先MACアドレスを設定
     // ========================================
 
-#if ENABLE_PING_SENDER
+#if CAPTURE_OWN_MAC
 
     // Ping送信機：自分自身のMACアドレス
     ESP_ERROR_CHECK(
@@ -417,8 +575,8 @@ static void wifi_csi_init()
     // Pingを送信しない受信機：
     // Ping送信機のMACアドレスを指定
     const uint8_t sender_mac[6] = {
-        0x38, 0x44, 0xBE,
-        0xA7, 0xB5, 0xE0};
+        0xD0, 0xCF, 0x13,
+        0xFF, 0x31, 0x10};
 
     memcpy(target_dmac, sender_mac, 6);
     ESP_LOGI(
@@ -796,6 +954,11 @@ static esp_err_t my_wifi_connect(void)
         goto cleanup;
     }
 
+    ESP_ERROR_CHECK(
+    esp_wifi_set_bandwidth(
+        WIFI_IF_STA,
+        WIFI_BW_HT20));
+
     // ⑧ SSID・パスワード設定
     wifi_config_t wifi_config = {
         .sta = {
@@ -923,7 +1086,7 @@ void app_main()
             0));
     }
     // Apply baud rate even when UART0 was already installed by the console.
-    // ESP_ERROR_CHECK(uart_set_baudrate(UART_NUM_0, 2000000));
+    ESP_ERROR_CHECK(uart_set_baudrate(UART_NUM_0, 2000000));
 
     /**
      * @brief This helper function configures Wi-Fi, as selected in menuconfig.
@@ -975,7 +1138,7 @@ void app_main()
 
 
     #if ENABLE_PING_SENDER
-
+    
     ESP_LOGI(
         TAG,
         "ROLE   : PING_SENDER"
@@ -1041,8 +1204,16 @@ void app_main()
         return;
     }
 
-    // Do not start stats logger: its text would corrupt the binary UART stream.
+    // In diagnostic mode no binary is written, so a one-shot log is safe.
     wifi_csi_init();
+#if CSI_DIAG_MODE
+    BaseType_t debug_task_result = xTaskCreate(
+        csi_stats_task, "csi_stats", 3072, NULL, 4, NULL);
+    if (debug_task_result != pdPASS) {
+        ESP_LOGE(TAG, "Failed to create CSI diagnostic task");
+        return;
+    }
+#endif
 #if ENABLE_PING_SENDER
     ESP_ERROR_CHECK(wifi_ping_router_start());
 #endif
